@@ -43,7 +43,7 @@
 
 ## 4. Open Questions (To Resolve in Phase 0)
 
-1. **Forge vs. Self-Hosted Overlay Pivot Check:** Do design partners strongly prefer replacing GitHub storage outright (with optional outbound mirror), or would 80% only adopt if it runs as a self-hosted coordination proxy *in front of* GitHub first?
+1. ~~**Forge vs. Self-Hosted Overlay Pivot Check**~~ — **Resolved:** Full self-hosted Git forge (standard `git` SSH/HTTPS + web UI) with optional outbound GitHub mirror. Do not build a GitHub-dependent overlay proxy.
 2. **Solo/Free Seat Cap:** Should the Self-Hosted Free tier cap at **10 humans**, **15 humans**, or be **unlimited humans** with monetization strictly on Team/Enterprise governance + Managed Cloud? (Test pricing sensitivity in Phase 0 interviews.)
 3. **CI Spec Ergonomics:** Should `.yo/checks.toml` be our minimal v1 format, or should we support a strict subset of GitHub Actions YAML from day one to lower migration friction?
 4. **Windows / macOS Runner Support:** Are v1 design partners 100% Linux-containerized for CI verification, or do any require native macOS/iOS runners?

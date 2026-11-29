@@ -1,0 +1,21 @@
+.DEFAULT_GOAL := run
+
+ADDR     ?= :3000
+DATA_DIR ?= ./data
+
+.PHONY: build run test clean docker
+
+build:
+	go build -o bin/yo-git ./cmd/yo-git
+
+run: build
+	./bin/yo-git -addr "$(ADDR)" -data "$(DATA_DIR)"
+
+test:
+	go test -v ./...
+
+clean:
+	rm -rf bin
+
+docker:
+	docker compose up -d --build

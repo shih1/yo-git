@@ -1,0 +1,15 @@
+services:
+  yo-git:
+    build: .
+    container_name: yo-git
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      - yo_git_data:/data
+    environment:
+      YO_GIT_PUBLIC_URL: "http://localhost:3000"
+      YO_GIT_DEFAULT_OWNER: "yoshih"
+
+volumes:
+  yo_git_data:

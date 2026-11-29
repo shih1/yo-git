@@ -3,13 +3,18 @@
 ADDR     ?= :3000
 DATA_DIR ?= ./data
 
-.PHONY: build run test clean docker
+.PHONY: build install run test clean docker
 
 build:
 	go build -o bin/yo-git ./cmd/yo-git
 
+install: build
+	mkdir -p $(HOME)/.local/bin
+	cp bin/yo-git $(HOME)/.local/bin/yo-git
+	@echo "Installed yo-git to $(HOME)/.local/bin/yo-git"
+
 run: build
-	./bin/yo-git -addr "$(ADDR)" -data "$(DATA_DIR)"
+	./bin/yo-git serve -addr "$(ADDR)" -data "$(DATA_DIR)"
 
 test:
 	go test -v ./...

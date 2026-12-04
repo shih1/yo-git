@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>yo-git Remote Server Setup — git.chris-shih.com</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface-2: #1c2128;
+      --border: #30363d;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --accent: #2f81f7;
+      --green: #3fb950;
+      --amber: #d29922;
+      --red: #f85149;
+      --mono: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      line-height: 1.6;
+      font-size: 15px;
+    }
+    .wrap {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 36px 20px 80px;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 20px;
+      margin-bottom: 28px;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 2px 10px;
+      border-radius: 999px;
+      background: rgba(47, 129, 247, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(47, 129, 247, 0.4);
+      margin-bottom: 10px;
+    }
+    h1 { margin: 0 0 8px; font-size: 28px; }
+    h2 { margin: 28px 0 12px; font-size: 19px; display: flex; align-items: center; gap: 10px; }
+    h3 { margin: 18px 0 8px; font-size: 15px; color: var(--fg); }
+    p { margin: 0 0 12px; color: var(--muted); }
+    strong { color: var(--fg); }
+    code {
+      font-family: var(--mono);
+      font-size: 13px;
+      background: var(--surface-2);
+      padding: 2px 6px;
+      border-radius: 4px;
+      color: var(--fg);
+    }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 22px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 9px 16px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .tab-btn.active {
+      background: rgba(47, 129, 247, 0.16);
+      color: var(--fg);
+      border-color: var(--accent);
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .step {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 18px 20px;
+      margin-bottom: 16px;
+    }
+    .step-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .step-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      cursor: pointer;
+    }
+    .step-title input[type="checkbox"] {
+      width: 17px;
+      height: 17px;
+      accent-color: var(--green);
+      cursor: pointer;
+    }
+    .step.done { border-color: rgba(63, 185, 80, 0.45); }
+    .step.done .step-title span { text-decoration: line-through; color: var(--muted); }
+    .code-block {
+      position: relative;
+      background: #010409;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin: 10px 0;
+      overflow: hidden;
+    }
+    .code-block pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--fg);
+    }
+    .copy-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      background: var(--surface-2);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--accent); }
+    .callout {
+      padding: 12px 14px;
+      border-radius: 6px;
+      margin: 12px 0;
+      font-size: 13.5px;
+    }
+    .callout-warn {
+      background: rgba(210, 153, 34, 0.1);
+      border: 1px solid rgba(210, 153, 34, 0.45);
+      color: #f0c674;
+    }
+    .callout-ok {
+      background: rgba(63, 185, 80, 0.1);
+      border: 1px solid rgba(63, 185, 80, 0.45);
+      color: #7ee787;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0;
+      font-size: 13.5px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .config-bar {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+      margin-bottom: 20px;
+      align-items: flex-end;
+    }
+    .config-bar label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .config-bar input {
+      background: var(--bg);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 7px 10px;
+      font-family: var(--mono);
+      font-size: 13px;
+      width: 220px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="badge">yo-git Remote Deployment Guide</div>
+      <h1>Host <code>yo-git</code> on <code>git.chris-shih.com</code></h1>
+      <p>Run your own Git Smart HTTP + Folder-Scoped PR server with automatic HTTPS, token auth, and optional GitHub mirroring.</p>
+    </header>
+
+    <div class="config-bar">
+      <div>
+        <label>Subdomain</label>
+        <input id="inpDomain" value="git.chris-shih.com" />
+      </div>
+      <div>
+        <label>VPS IP (for Option A)</label>
+        <input id="inpIP" value="YOUR_VPS_IP" />
+      </div>
+      <div>
+        <label>Default Owner</label>
+        <input id="inpOwner" value="yoshih" />
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="tunnel">Option A: Repurposed Mac Home-Server + Cloudflare Tunnel (Recommended · $0/mo)</button>
+      <button class="tab-btn" data-tab="vps">Option B: Cloud VPS + Caddy HTTPS (~$5/mo)</button>
+    </div>
+
+    <!-- OPTION B: VPS + CADDY -->
+    <div id="panel-vps" class="panel">
+      <div class="step" data-step="vps-1">
+        <div class="step-head">
+          <label class="step-title"><input type="checkbox" /> <span>1. Point DNS to your VPS</span></label>
+        </div>
+        <p>Spin up any tiny Linux VPS (Ubuntu 24.04 on Hetzner CX22, DigitalOcean Droplet, or AWS Lightsail — 1 vCPU / 1 GB RAM is plenty). Then add one DNS record for <strong>chris-shih.com</strong>:</p>
+        <table>
+          <thead><tr><th>Type</th><th>Name / Host</th><th>Value</th><th>Proxy / TTL</th></tr></thead>
+          <tbody>
+            <tr><td><code>A</code></td><td><code>git</code> (creates <code class="t-domain">git.chris-shih.com</code>)</td><td><code class="t-ip">YOUR_VPS_IP</code></td><td>DNS only (grey cloud if Cloudflare) · Auto</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="step" data-step="vps-2">
+        <div class="step-head">
+          <label class="step-title"><input type="checkbox" /> <span>2. Install Docker &amp; Caddy on the VPS</span></label>
+        </div>
+        <p>SSH into your server and install Docker + Caddy (Caddy handles Let's Encrypt HTTPS certificates automatically) and lock down the firewall to ports 22, 80, and 443:</p>
+        <div class="code-block">
+          <button class="copy-btn">Copy</button>
+          <pre>ssh root@<span class="t-ip">YOUR_VPS_IP</span>
+
+# Install Docker
+curl -fsSL https://get.docker.com | sh
+
+# Install Caddy (automatic HTTPS reverse proxy)
+apt-get update && apt-get install -y caddy ufw
+
+# Firewall: only SSH + HTTP/HTTPS
+ufw allow 22/tcp && ufw allow 80/tcp && ufw allow 443/tcp && ufw --force enable</pre>
+        </div>
+      </div>
+
+      <div class="step" data-step="vps-3">
+        <div class="step-head">
+          <label class="step-title"><input type="checkbox" /> <span>3. Copy <code>yo-git</code> to the VPS &amp; start it</span></label>
+        </div>
+        <p>From your Mac, sync your local <code>/Users/yoshih/yo-git</code> folder (excluding local <code>./data</code> and <code>./bin</code>) to <code>/opt/yo-git</code> on the VPS:</p>
+        <div class="code-block">
+          <button class="copy-btn">Copy</button>
+          <pre>rsync -avz --exclude '.git' --exclude 'data' --exclude 'bin' \
+  /Users/yoshih/yo-git/ root@<span class="t-ip">YOUR_VPS_IP</span>:/opt/yo-git/</pre>
+        </div>
+        <p>Then on the VPS, configure <code>docker-compose.yml</code> to bind only to localhost (<code>127.0.0.1:3000:3000</code>) with your public HTTPS URL and boot it:</p>
+        <div class="code-block">
+          <button class="copy-btn">Copy</button>
+          <pre>cd /opt/yo-git
+cat &gt; docker-compose.yml &lt;&lt;'EOF'
+services:
+  yo-git:
+    build: .
+    container_name: yo-git
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - yo_git_data:/data
+    environment:
+      YO_GIT_PUBLIC_URL: "https://<span class="t-domain">git.chris-shih.com</span>"
+      YO_GIT_DEFAULT_OWNER: "<span class="t-owner">yoshih</span>"
+
+volumes:
+  yo_git_data:
+EOF
+
+docker compose up -d --build</pre>
+        </div>
+      </div>
+
+      <div class="step" data-step="vps-4">
+        <div class="step-head">
+          <label class="step-title"><input type="checkbox" /> <span>4. Enable Automatic HTTPS with Caddy</span></label>
+        </div>
+        <p>Write a 3-line Caddyfile on the VPS and reload Caddy. It will automatically provision and renew a TLS cert for <code class="t-domain">git.chris-shih.com</code>:</p>
+        <div class="code-block">
+          <button class="copy-btn">Copy</button>
+          <pre>cat &gt; /etc/caddy/Caddyfile &lt;&lt;'EOF'
+<span class="t-domain">git.chris-shih.com</span> {
+    reverse_proxy 127.0.0.1:3000
+}
+EOF
+
+systemctl reload caddy
+curl -s https://<span class="t-domain">git.chris-shih.com</span>/api/meta</pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- OPTION A: MAC HOME-SERVER + CLOUDFLARE TUNNEL -->
+    <div id="panel-tunnel" class="panel active">
+      <div class="step" data-step="tun-0">
+        <div class="step-head">
+          <label class="step-title"><input type="checkbox" /> <span>1. Run locally as a background macOS service (Start Here Now)</span></label>
+        </div>
+        <p>Installs a <code>launchd</code> agent so <code>yo-git</code> starts automatically on login, restarts on crash, and binds safely to <code>127.0.0.1:3000</code>:</p>
+        <div class="code-block">
+          <button class="copy-btn">Copy</button>
+          <pre>cd /Users/yoshih/yo-git
+./scripts/mac-server.sh install
+./scripts/mac-server.sh status</pre>
+        </div>
+      </div>
+
+      <div class="step" data-step="tun-1">
+        <div class="step-head">
+          <label class="step-title"><input type="checkbox" /> <span>2. Keep your repurposed Mac awake 24/7 (when plugged in)</span></label>
+        </div>
+        <p>Prevents system/disk sleep on AC power, enables Wake-on-LAN, and auto-reboots after a power outage (display still sleeps after 10 min):</p>
+        <div class="code-block">
+          <button class="copy-btn">Copy</button>
+          <pre>sudo pmset -c sleep 0 displaysleep 10 disksleep 0 autorestart 1 womp 1</pre>
+        </div>
+      </div>
+
+      <div class="step" data-step="tun-2">
+        <div class="step-head">
+          <label class="step-title"><input type="checkbox" /> <span>3. Flip it live on <code class="t-domain">git.chris-shih.com</code> via Cloudflare Tunnel</span></label>
+        </div>
+        <p>When you're ready to put it on the web, one command authenticates Cloudflare, creates the tunnel, routes DNS for <code class="t-domain">git.chris-shih.com</code>, updates <code>yo-git</code>'s public URL, and installs the <code>cloudflared</code> LaunchAgent — zero open router ports:</p>
+        <div class="code-block">
+          <button class="copy-btn">Copy</button>
+          <pre>brew install cloudflared
+cd /Users/yoshih/yo-git
+./scripts/mac-server.sh tunnel-setup <span class="t-domain">git.chris-shih.com</span></pre>
+        </div>
+        <div class="callout callout-ok">
+          <strong>Built-in remote protection:</strong> Once you create your first token in Step 5 below, every remote write arriving through Cloudflare Tunnel (<code>CF-Connecting-IP</code>) automatically requires <code>Authorization: Bearer &lt;token&gt;</code> — while localhost stays frictionless.
+        </div>
+      </div>
+    </div>
+
+    <!-- SHARED FINAL STEPS -->
+    <h2>Connect Your Mac CLI &amp; Lock Down Auth</h2>
+
+    <div class="step" data-step="shared-5">
+      <div class="step-head">
+        <label class="step-title"><input type="checkbox" /> <span>5. Create your Access Token immediately (locks down <code>git push</code>)</span></label>
+      </div>
+      <div class="callout callout-warn">
+        <strong>Important security step:</strong> <code>yo-git</code> starts in open local mode until at least one token exists. Create your first token right after the server comes online so only authenticated clients can push!
+      </div>
+      <div class="code-block">
+        <button class="copy-btn">Copy</button>
+        <pre># Point your local CLI to your remote server
+yo-git config set-url https://<span class="t-domain">git.chris-shih.com</span>
+
+# Generate your personal token (enables auth on git push)
+TOKEN=$(yo-git auth token create macbook)
+echo "Save this token: $TOKEN"
+
+# Save it to ~/.config/yo-git/config.json
+yo-git auth login --url https://<span class="t-domain">git.chris-shih.com</span> --owner <span class="t-owner">yoshih</span> --token "$TOKEN"</pre>
+      </div>
+      <p>Optional: Create a path-scoped token for an AI agent so it can only write inside specific folders and can never land directly to <code>main</code>:</p>
+      <div class="code-block">
+        <button class="copy-btn">Copy</button>
+        <pre>yo-git auth token create coding-agent --agent --allow "src/**,tests/**" --deny "infra/**"</pre>
+      </div>
+    </div>
+
+    <div class="step" data-step="shared-6">
+      <div class="step-head">
+        <label class="step-title"><input type="checkbox" /> <span>6. Push your first repo &amp; test folder-scoped branches</span></label>
+      </div>
+      <div class="code-block">
+        <button class="copy-btn">Copy</button>
+        <pre># Inside any local project folder:
+yo-git repo create my-app --source . --push
+
+# Or keep GitHub as `origin` and add your server as a second remote:
+yo-git repo create my-app --source . --remote yogit --push
+
+# Create a branch with a declared folder scope (installs soft post-commit hook):
+yo-git branch create feat/auth --scope "src/auth/"
+
+# Make commits, push, and open a PR (auto-inherits branch scope &amp; flags drift):
+git push -u origin feat/auth
+yo-git pr create --title "Add auth flow"
+yo-git repo view --web</pre>
+      </div>
+      <div class="callout callout-ok">
+        When <code>git push</code> prompts for credentials on macOS, enter your username (<code class="t-owner">yoshih</code>) and paste your <code>yogit_...</code> token as the password — macOS Keychain will remember it automatically.
+      </div>
+    </div>
+
+    <div class="step" data-step="shared-7">
+      <div class="step-head">
+        <label class="step-title"><input type="checkbox" /> <span>7. Backups &amp; GitHub Outbound Mirror (Optional)</span></label>
+      </div>
+      <p>You can mirror any repo automatically back to GitHub on every push &amp; PR merge (so GitHub stays a live off-site backup):</p>
+      <div class="code-block">
+        <button class="copy-btn">Copy</button>
+        <pre>yo-git repo create my-app --source . --push \
+  --mirror https://github.com/YOUR_GH_USER/my-app.git \
+  --mirror-token ghp_YOUR_GITHUB_PAT</pre>
+      </div>
+      <p>To back up the entire Docker volume on your VPS to a tarball:</p>
+      <div class="code-block">
+        <button class="copy-btn">Copy</button>
+        <pre>docker run --rm -v yo-git_yo_git_data:/data -v $(pwd):/backup alpine \
+  tar czf /backup/yo-git-backup-$(date +%F).tar.gz -C /data .</pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Tab switching
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+        document.querySelectorAll('.panel').forEach((p) => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById('panel-' + btn.dataset.tab).classList.add('active');
+      };
+    });
+
+    // Live template substitution for domain / IP / owner
+    const inpDomain = document.getElementById('inpDomain');
+    const inpIP = document.getElementById('inpIP');
+    const inpOwner = document.getElementById('inpOwner');
+    function syncVars() {
+      const d = inpDomain.value.trim() || 'git.chris-shih.com';
+      const ip = inpIP.value.trim() || 'YOUR_VPS_IP';
+      const o = inpOwner.value.trim() || 'yoshih';
+      document.querySelectorAll('.t-domain').forEach((el) => (el.textContent = d));
+      document.querySelectorAll('.t-ip').forEach((el) => (el.textContent = ip));
+      document.querySelectorAll('.t-owner').forEach((el) => (el.textContent = o));
+    }
+    [inpDomain, inpIP, inpOwner].forEach((i) => i.addEventListener('input', syncVars));
+
+    // Copy buttons
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.onclick = async () => {
+        const pre = btn.parentElement.querySelector('pre');
+        await navigator.clipboard.writeText(pre.innerText);
+        const orig = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => (btn.textContent = orig), 1400);
+      };
+    });
+
+    // Persistent checklist state
+    const KEY = 'yo-git-setup-checks-v1';
+    const saved = JSON.parse(localStorage.getItem(KEY) || '{}');
+    document.querySelectorAll('.step[data-step]').forEach((step) => {
+      const id = step.dataset.step;
+      const cb = step.querySelector('input[type="checkbox"]');
+      if (saved[id]) {
+        cb.checked = true;
+        step.classList.add('done');
+      }
+      cb.onchange = () => {
+        saved[id] = cb.checked;
+        step.classList.toggle('done', cb.checked);
+        localStorage.setItem(KEY, JSON.stringify(saved));
+      };
+    });
+  </script>
+</body>
+</html>

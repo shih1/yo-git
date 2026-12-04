@@ -56,9 +56,16 @@ type CompareResult struct {
 }
 
 func runGit(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+	return runGitInput(ctx, dir, env, nil, args...)
+}
+
+func runGitInput(ctx context.Context, dir string, env []string, stdin []byte, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if dir != "" {
 		cmd.Dir = dir
+	}
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
 	}
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	cmd.Env = append(cmd.Env, env...)
@@ -94,8 +101,11 @@ func InitBare(ctx context.Context, repoPath, defaultBranch string, withReadme bo
 	if err := os.MkdirAll(filepath.Dir(repoPath), 0o755); err != nil {
 		return err
 	}
-	if _, err := runGit(ctx, "", nil, "init", "--bare", "--initial-branch="+defaultBranch, repoPath); err != nil {
-		return err
+	if _, err := runGit(ctx, "", nil, "init", "--bare", "--ref-format=reftable", "--initial-branch="+defaultBranch, repoPath); err != nil {
+		// Fallback for older Git binaries without reftable support
+		if _, err2 := runGit(ctx, "", nil, "init", "--bare", "--initial-branch="+defaultBranch, repoPath); err2 != nil {
+			return err2
+		}
 	}
 	if _, err := runGit(ctx, repoPath, nil, "config", "http.receivepack", "true"); err != nil {
 		return err
@@ -174,6 +184,26 @@ func ListBranches(ctx context.Context, repoPath string) ([]string, error) {
 		}
 	}
 	return res, nil
+}
+
+// CreateBranch atomically creates a new branch refs/heads/<branchName> pointing to fromRef.
+func CreateBranch(ctx context.Context, repoPath, branchName, fromRef string) (string, error) {
+	branchName = strings.TrimSpace(strings.TrimPrefix(branchName, "refs/heads/"))
+	if branchName == "" || strings.Contains(branchName, "..") || strings.ContainsAny(branchName, " \t\n~^:?*[\\") {
+		return "", fmt.Errorf("invalid branch name: %q", branchName)
+	}
+	if fromRef == "" {
+		fromRef = DetectDefaultBranch(ctx, repoPath)
+	}
+	baseOID, err := ResolveRef(ctx, repoPath, fromRef)
+	if err != nil {
+		return "", fmt.Errorf("resolve base ref %q: %w", fromRef, err)
+	}
+	zeroOID := strings.Repeat("0", 40)
+	if _, err := runGit(ctx, repoPath, nil, "update-ref", "refs/heads/"+branchName, baseOID, zeroOID); err != nil {
+		return "", fmt.Errorf("create branch %s: %w", branchName, err)
+	}
+	return baseOID, nil
 }
 
 func ListTags(ctx context.Context, repoPath string) ([]string, error) {
@@ -363,11 +393,20 @@ func CompareBranches(ctx context.Context, repoPath, base, head string) (*Compare
 }
 
 func MergeBranches(ctx context.Context, repoPath, base, head, message, authorName, authorEmail string) (string, error) {
+	return MergeBranchesWithStrategy(ctx, repoPath, base, head, "merge", message, authorName, authorEmail)
+}
+
+// MergeBranchesWithStrategy merges head into base using "merge" (2-parent), "squash" (1-parent squashed commit),
+// or "rebase" (fast-forward if linear, otherwise single-parent linear commit onto base).
+func MergeBranchesWithStrategy(ctx context.Context, repoPath, base, head, strategy, message, authorName, authorEmail string) (string, error) {
 	if authorName == "" {
 		authorName = "yoshih"
 	}
 	if authorEmail == "" {
 		authorEmail = authorName + "@yo-git.local"
+	}
+	if strategy == "" {
+		strategy = "merge"
 	}
 	baseOIDBytes, err := runGit(ctx, repoPath, nil, "rev-parse", "refs/heads/"+base)
 	if err != nil {
@@ -379,6 +418,16 @@ func MergeBranches(ctx context.Context, repoPath, base, head, message, authorNam
 	}
 	baseOID := strings.TrimSpace(string(baseOIDBytes))
 	headOID := strings.TrimSpace(string(headOIDBytes))
+
+	// Fast-forward shortcut for "rebase" when base is already an ancestor of head
+	if strategy == "rebase" {
+		if _, err := runGit(ctx, repoPath, nil, "merge-base", "--is-ancestor", baseOID, headOID); err == nil {
+			if _, err := runGit(ctx, repoPath, nil, "update-ref", "refs/heads/"+base, headOID, baseOID); err != nil {
+				return "", err
+			}
+			return headOID, nil
+		}
+	}
 
 	treeOut, err := runGit(ctx, repoPath, nil, "merge-tree", "--write-tree", baseOID, headOID)
 	if err != nil {
@@ -395,7 +444,13 @@ func MergeBranches(ctx context.Context, repoPath, base, head, message, authorNam
 		"GIT_COMMITTER_EMAIL=" + authorEmail,
 		"GIT_COMMITTER_DATE=" + now,
 	}
-	commitOut, err := runGit(ctx, repoPath, env, "commit-tree", treeOID, "-p", baseOID, "-p", headOID, "-m", message)
+	var commitArgs []string
+	if strategy == "squash" || strategy == "rebase" {
+		commitArgs = []string{"commit-tree", treeOID, "-p", baseOID, "-m", message}
+	} else {
+		commitArgs = []string{"commit-tree", treeOID, "-p", baseOID, "-p", headOID, "-m", message}
+	}
+	commitOut, err := runGit(ctx, repoPath, env, commitArgs...)
 	if err != nil {
 		return "", err
 	}
@@ -404,6 +459,93 @@ func MergeBranches(ctx context.Context, repoPath, base, head, message, authorNam
 		return "", err
 	}
 	return newOID, nil
+}
+
+func DeleteBranch(ctx context.Context, repoPath, branchName string) error {
+	branchName = strings.TrimSpace(strings.TrimPrefix(branchName, "refs/heads/"))
+	if branchName == "" {
+		return errors.New("branch name required")
+	}
+	_, err := runGit(ctx, repoPath, nil, "update-ref", "-d", "refs/heads/"+branchName)
+	return err
+}
+
+func CreateTag(ctx context.Context, repoPath, tagName, targetRef, message, authorName, authorEmail string) (string, error) {
+	tagName = strings.TrimSpace(strings.TrimPrefix(tagName, "refs/tags/"))
+	if tagName == "" || strings.ContainsAny(tagName, " \t\n~^:?*[\\") {
+		return "", fmt.Errorf("invalid tag name: %q", tagName)
+	}
+	oid, err := ResolveRef(ctx, repoPath, targetRef)
+	if err != nil {
+		return "", fmt.Errorf("resolve ref %q: %w", targetRef, err)
+	}
+	if _, err := runGit(ctx, repoPath, nil, "update-ref", "refs/tags/"+tagName, oid); err != nil {
+		return "", err
+	}
+	return oid, nil
+}
+
+type SearchMatch struct {
+	Owner string `json:"owner"`
+	Repo  string `json:"repo"`
+	Ref   string `json:"ref"`
+	Path  string `json:"path"`
+	Line  int    `json:"line"`
+	Text  string `json:"text"`
+}
+
+// SearchRepo runs `git grep` against a bare repo ref without needing a working tree.
+func SearchRepo(ctx context.Context, repoPath, owner, repo, ref, query string, maxResults int) []SearchMatch {
+	query = strings.TrimSpace(query)
+	if query == "" || IsEmpty(ctx, repoPath) {
+		return nil
+	}
+	if ref == "" {
+		ref = DetectDefaultBranch(ctx, repoPath)
+	}
+	if maxResults <= 0 {
+		maxResults = 30
+	}
+	out, err := runGit(ctx, repoPath, nil, "grep", "-n", "-I", "-i", "-F", "--max-count=5", query, ref)
+	if err != nil && len(out) == 0 {
+		return nil
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	res := make([]SearchMatch, 0, min(len(lines), maxResults))
+	prefix := ref + ":"
+	for _, raw := range lines {
+		if len(res) >= maxResults {
+			break
+		}
+		if !strings.HasPrefix(raw, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(raw, prefix)
+		p1 := strings.IndexByte(rest, ':')
+		if p1 <= 0 {
+			continue
+		}
+		filePath := rest[:p1]
+		afterPath := rest[p1+1:]
+		p2 := strings.IndexByte(afterPath, ':')
+		if p2 <= 0 {
+			continue
+		}
+		ln, _ := strconv.Atoi(afterPath[:p2])
+		txt := strings.TrimSpace(afterPath[p2+1:])
+		if len(txt) > 200 {
+			txt = txt[:200] + "…"
+		}
+		res = append(res, SearchMatch{
+			Owner: owner,
+			Repo:  repo,
+			Ref:   ref,
+			Path:  filePath,
+			Line:  ln,
+			Text:  txt,
+		})
+	}
+	return res
 }
 
 func CommitFile(ctx context.Context, repoPath, branch, relPath string, content []byte, message, authorName, authorEmail string) error {
@@ -502,4 +644,215 @@ func parseDiffFiles(raw string) []DiffFile {
 		})
 	}
 	return files
+}
+
+// FileChange represents a single server-side file upsert or deletion in an API-first changeset.
+type FileChange struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	Delete  bool   `json:"delete,omitempty"`
+}
+
+// ResolveRef resolves a branch, tag, ref, or commit SHA to its full 40-char commit OID.
+func ResolveRef(ctx context.Context, repoPath, ref string) (string, error) {
+	if ref == "" {
+		ref = DetectDefaultBranch(ctx, repoPath)
+	}
+	out, err := runGit(ctx, repoPath, nil, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// BuildSnapshotTarGz streams a thin, .git-free tar.gz archive of commitOID, optionally scoped to paths.
+func BuildSnapshotTarGz(ctx context.Context, repoPath, commitOID string, paths []string) ([]byte, error) {
+	args := []string{"archive", "--format=tar.gz", commitOID}
+	cleanPaths := make([]string, 0, len(paths))
+	for _, p := range paths {
+		p = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.TrimSpace(p))), "/")
+		if p == "" || p == "." || strings.HasPrefix(p, "..") {
+			continue
+		}
+		cleanPaths = append(cleanPaths, p)
+	}
+	if len(cleanPaths) > 0 {
+		args = append(args, "--")
+		args = append(args, cleanPaths...)
+	}
+	return runGit(ctx, repoPath, nil, args...)
+}
+
+// CommitTreeBatch creates a commit purely server-side (zero working copy, zero clone) using an
+// ephemeral GIT_INDEX_FILE and writes it to targetRef (e.g. refs/changesets/cs-42).
+func CommitTreeBatch(ctx context.Context, repoPath, baseRef, targetRef string, files []FileChange, message, authorName, authorEmail string) (commitOID string, baseOID string, err error) {
+	if len(files) == 0 {
+		return "", "", errors.New("at least one file change is required")
+	}
+	if authorName == "" {
+		authorName = "yoshih"
+	}
+	if authorEmail == "" {
+		authorEmail = authorName + "@yo-git.local"
+	}
+
+	tmpIdx, err := os.CreateTemp("", "yo-git-idx-*")
+	if err != nil {
+		return "", "", err
+	}
+	idxPath := tmpIdx.Name()
+	_ = tmpIdx.Close()
+	_ = os.Remove(idxPath) // git read-tree / update-index expects either absent or valid index file
+	defer os.Remove(idxPath)
+
+	idxEnv := []string{"GIT_INDEX_FILE=" + idxPath}
+
+	if !IsEmpty(ctx, repoPath) {
+		baseOID, err = ResolveRef(ctx, repoPath, baseRef)
+		if err != nil {
+			return "", "", fmt.Errorf("resolve base ref %q: %w", baseRef, err)
+		}
+		if _, err := runGit(ctx, repoPath, idxEnv, "read-tree", baseOID); err != nil {
+			return "", "", fmt.Errorf("read-tree %s: %w", baseOID, err)
+		}
+	}
+
+	for _, fc := range files {
+		cleanP := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.TrimSpace(fc.Path))), "/")
+		if cleanP == "" || cleanP == "." || strings.HasPrefix(cleanP, "..") {
+			return "", "", fmt.Errorf("invalid file path: %q", fc.Path)
+		}
+		if fc.Delete {
+			if _, err := runGit(ctx, repoPath, idxEnv, "update-index", "--force-remove", cleanP); err != nil {
+				return "", "", fmt.Errorf("remove %s: %w", cleanP, err)
+			}
+			continue
+		}
+		blobOut, err := runGitInput(ctx, repoPath, idxEnv, []byte(fc.Content), "hash-object", "-w", "--stdin")
+		if err != nil {
+			return "", "", fmt.Errorf("hash-object %s: %w", cleanP, err)
+		}
+		blobOID := strings.TrimSpace(string(blobOut))
+		if _, err := runGit(ctx, repoPath, idxEnv, "update-index", "--add", "--cacheinfo", "100644,"+blobOID+","+cleanP); err != nil {
+			return "", "", fmt.Errorf("update-index %s: %w", cleanP, err)
+		}
+	}
+
+	treeOut, err := runGit(ctx, repoPath, idxEnv, "write-tree")
+	if err != nil {
+		return "", "", fmt.Errorf("write-tree: %w", err)
+	}
+	treeOID := strings.TrimSpace(string(treeOut))
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	commitEnv := []string{
+		"GIT_AUTHOR_NAME=" + authorName,
+		"GIT_AUTHOR_EMAIL=" + authorEmail,
+		"GIT_AUTHOR_DATE=" + now,
+		"GIT_COMMITTER_NAME=" + authorName,
+		"GIT_COMMITTER_EMAIL=" + authorEmail,
+		"GIT_COMMITTER_DATE=" + now,
+	}
+	commitArgs := []string{"commit-tree", treeOID}
+	if baseOID != "" {
+		commitArgs = append(commitArgs, "-p", baseOID)
+	}
+	commitArgs = append(commitArgs, "-m", message)
+	commitOut, err := runGit(ctx, repoPath, commitEnv, commitArgs...)
+	if err != nil {
+		return "", "", fmt.Errorf("commit-tree: %w", err)
+	}
+	commitOID = strings.TrimSpace(string(commitOut))
+
+	if targetRef != "" {
+		if _, err := runGit(ctx, repoPath, nil, "update-ref", targetRef, commitOID); err != nil {
+			return "", "", fmt.Errorf("update-ref %s: %w", targetRef, err)
+		}
+	}
+	return commitOID, baseOID, nil
+}
+
+// LandChangeset performs a lock-free server-side 3-way merge of csCommitOID onto refs/heads/<baseBranch>
+// using `git merge-tree --write-tree` and an optimistic compare-and-swap (CAS) `update-ref` retry loop.
+// Concurrent agents landing disjoint files never block or require client-side rebases.
+func LandChangeset(ctx context.Context, repoPath, baseBranch, csCommitOID, message, authorName, authorEmail string) (string, error) {
+	if authorName == "" {
+		authorName = "yoshih"
+	}
+	if authorEmail == "" {
+		authorEmail = authorName + "@yo-git.local"
+	}
+	targetRef := "refs/heads/" + baseBranch
+
+	const maxAttempts = 8
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		baseOIDBytes, err := runGit(ctx, repoPath, nil, "rev-parse", "--verify", targetRef)
+		if err != nil {
+			// Branch does not exist yet (e.g. empty repo): fast-forward create via CAS from zero OID.
+			zeroOID := strings.Repeat("0", 40)
+			if _, err2 := runGit(ctx, repoPath, nil, "update-ref", targetRef, csCommitOID, zeroOID); err2 != nil {
+				lastErr = err2
+				continue
+			}
+			return csCommitOID, nil
+		}
+		baseOID := strings.TrimSpace(string(baseOIDBytes))
+
+		// In-memory 3-way merge without touching any working tree
+		treeOut, err := runGit(ctx, repoPath, nil, "merge-tree", "--write-tree", baseOID, csCommitOID)
+		if err != nil {
+			return "", fmt.Errorf("merge conflict landing onto %s: %w", baseBranch, err)
+		}
+		treeOID := strings.Fields(string(treeOut))[0]
+
+		now := time.Now().UTC().Format(time.RFC3339)
+		env := []string{
+			"GIT_AUTHOR_NAME=" + authorName,
+			"GIT_AUTHOR_EMAIL=" + authorEmail,
+			"GIT_AUTHOR_DATE=" + now,
+			"GIT_COMMITTER_NAME=" + authorName,
+			"GIT_COMMITTER_EMAIL=" + authorEmail,
+			"GIT_COMMITTER_DATE=" + now,
+		}
+		commitOut, err := runGit(ctx, repoPath, env, "commit-tree", treeOID, "-p", baseOID, "-p", csCommitOID, "-m", message)
+		if err != nil {
+			return "", err
+		}
+		newOID := strings.TrimSpace(string(commitOut))
+
+		// Atomic CAS: only succeeds if baseBranch is still at baseOID.
+		// If another agent landed concurrently, retry seamlessly on the fresh baseOID.
+		if _, err := runGit(ctx, repoPath, nil, "update-ref", targetRef, newOID, baseOID); err != nil {
+			lastErr = err
+			time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+			continue
+		}
+		return newOID, nil
+	}
+	return "", fmt.Errorf("CAS contention landing onto %s after %d attempts: %w", baseBranch, maxAttempts, lastErr)
+}
+
+// DiffCommits computes the file diffs and live mergeability between baseRef and headCommit.
+func DiffCommits(ctx context.Context, repoPath, baseRef, headCommit string) ([]DiffFile, string, bool, error) {
+	baseOID, err := ResolveRef(ctx, repoPath, baseRef)
+	if err != nil {
+		// Repo might be empty; show commit against empty tree
+		diffOut, err2 := runGit(ctx, repoPath, nil, "show", "--format=", "--patch", headCommit)
+		if err2 != nil {
+			return nil, "", false, err2
+		}
+		raw := string(diffOut)
+		return parseDiffFiles(raw), raw, true, nil
+	}
+	diffOut, err := runGit(ctx, repoPath, nil, "diff", baseOID+"..."+headCommit)
+	if err != nil {
+		return nil, "", false, err
+	}
+	mergeable := true
+	if _, err := runGit(ctx, repoPath, nil, "merge-tree", "--write-tree", baseOID, headCommit); err != nil {
+		mergeable = false
+	}
+	raw := string(diffOut)
+	return parseDiffFiles(raw), raw, mergeable, nil
 }

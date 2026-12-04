@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,10 +31,12 @@ type Config struct {
 }
 
 type Server struct {
-	cfg      Config
-	store    *store.Store
-	reposDir string
-	staticFS fs.FS
+	cfg       Config
+	store     *store.Store
+	reposDir  string
+	snapshots *snapshotCache
+	staticFS  fs.FS
+	startedAt time.Time
 }
 
 func New(cfg Config) (*Server, error) {
@@ -53,11 +56,17 @@ func New(cfg Config) (*Server, error) {
 	if err := os.MkdirAll(reposDir, 0o755); err != nil {
 		return nil, err
 	}
+	sc, err := newSnapshotCache(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
 	return &Server{
-		cfg:      cfg,
-		store:    st,
-		reposDir: reposDir,
-		staticFS: web.StaticFS(),
+		cfg:       cfg,
+		store:     st,
+		reposDir:  reposDir,
+		snapshots: sc,
+		staticFS:  web.StaticFS(),
+		startedAt: time.Now().UTC(),
 	}, nil
 }
 
@@ -158,6 +167,7 @@ func (s *Server) onRepoPushed(owner, repo string) {
 	if err != nil {
 		return
 	}
+	s.store.RecordActivity("push", store.RepoKey(owner, repo), s.cfg.DefaultOwner, "pushed to "+owner+"/"+repo, "/"+owner+"/"+repo)
 	if r.MirrorAuto && r.MirrorURL != "" {
 		s.syncMirror(ctx, owner, repo)
 	}
@@ -207,16 +217,73 @@ func decodeJSON(r *http.Request, dst any) error {
 	return json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(dst)
 }
 
+func isRemoteRequest(r *http.Request) bool {
+	if r.Header.Get("CF-Connecting-IP") != "" || r.Header.Get("X-Forwarded-For") != "" {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && !ip.IsLoopback()
+}
+
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimPrefix(r.URL.Path, "/api")
 
+	// Enforce token auth on all mutating API requests coming from outside localhost (e.g. Cloudflare Tunnel)
+	// once at least one token has been created.
+	isMutation := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete
+	if isMutation && s.store.HasTokens() && isRemoteRequest(r) {
+		rawTok := extractToken(r)
+		if _, ok := s.store.LookupToken(rawTok); !ok {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="yo-git"`)
+			writeErr(w, http.StatusUnauthorized, "authentication required for remote writes (pass Authorization: Bearer <token>)")
+			return
+		}
+	}
+
 	switch {
-	case p == "/meta" && r.Method == http.MethodGet:
+	case p == "/health" && r.Method == http.MethodGet:
+		authMode := "open"
+		if s.store.HasTokens() {
+			authMode = "protected"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"public_url":    s.cfg.PublicURL,
-			"default_owner": s.cfg.DefaultOwner,
-			"version":       "0.1.0",
+			"ok":         true,
+			"status":     "healthy",
+			"version":    "0.2.0-ailab",
+			"auth_mode":  authMode,
+			"repos":      len(s.store.ListRepos()),
+			"uptime_sec": int64(time.Since(s.startedAt).Seconds()),
 		})
+		return
+
+	case p == "/meta" && r.Method == http.MethodGet:
+		authMode := "open"
+		if s.store.HasTokens() {
+			authMode = "protected"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"public_url":     s.cfg.PublicURL,
+			"default_owner":  s.cfg.DefaultOwner,
+			"version":        "0.2.0-ailab",
+			"auth_mode":      authMode,
+			"snapshot_stats": s.snapshots.stats(),
+		})
+		return
+
+	case p == "/snapshot-stats" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, s.snapshots.stats())
+		return
+
+	case p == "/search" && r.Method == http.MethodGet:
+		s.handleSearch(w, r)
+		return
+
+	case p == "/activity" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"activity": s.store.ListActivity(30)})
 		return
 
 	case p == "/tokens" && r.Method == http.MethodGet:
@@ -225,8 +292,13 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 	case p == "/tokens" && r.Method == http.MethodPost:
 		var req struct {
-			Name  string `json:"name"`
-			Owner string `json:"owner"`
+			Name         string   `json:"name"`
+			Owner        string   `json:"owner"`
+			Role         string   `json:"role"`
+			AllowedRepos []string `json:"allowed_repos"`
+			AllowPaths   []string `json:"allow_paths"`
+			DenyPaths    []string `json:"deny_paths"`
+			AllowLand    *bool    `json:"allow_land"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -238,7 +310,23 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		if req.Owner == "" {
 			req.Owner = s.cfg.DefaultOwner
 		}
-		tok, err := s.store.CreateToken(req.Owner, req.Name)
+		role := strings.ToLower(strings.TrimSpace(req.Role))
+		if role != "agent" {
+			role = "human"
+		}
+		allowLand := role == "human"
+		if req.AllowLand != nil {
+			allowLand = *req.AllowLand
+		}
+		tok, err := s.store.CreateScopedToken(store.TokenSpec{
+			Name:         req.Name,
+			Owner:        req.Owner,
+			Role:         role,
+			AllowedRepos: req.AllowedRepos,
+			AllowPaths:   req.AllowPaths,
+			DenyPaths:    req.DenyPaths,
+			AllowLand:    allowLand,
+		})
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -250,12 +338,13 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		repos := s.store.ListRepos()
 		type repoItem struct {
 			*store.Repo
-			OpenIssues int `json:"open_issues"`
-			OpenPRs    int `json:"open_prs"`
+			OpenIssues     int `json:"open_issues"`
+			OpenPRs        int `json:"open_prs"`
+			OpenChangesets int `json:"open_changesets"`
 		}
 		out := make([]repoItem, 0, len(repos))
 		for _, rp := range repos {
-			oi, op := 0, 0
+			oi, op, oc := 0, 0, 0
 			for _, iss := range s.store.ListIssues(rp.Owner, rp.Name) {
 				if iss.State == "open" {
 					oi++
@@ -266,7 +355,12 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 					op++
 				}
 			}
-			out = append(out, repoItem{Repo: rp, OpenIssues: oi, OpenPRs: op})
+			for _, cs := range s.store.ListChangesets(rp.Owner, rp.Name) {
+				if cs.State == "open" {
+					oc++
+				}
+			}
+			out = append(out, repoItem{Repo: rp, OpenIssues: oi, OpenPRs: op, OpenChangesets: oc})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"repos": out})
 		return
@@ -338,6 +432,7 @@ func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, err.Error())
 		return
 	}
+	s.store.RecordActivity("repo_created", store.RepoKey(created.Owner, created.Name), created.Owner, "created repository "+created.Owner+"/"+created.Name, "/"+created.Owner+"/"+created.Name)
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -419,7 +514,8 @@ func (s *Server) handleRepoSubroutes(w http.ResponseWriter, r *http.Request, tai
 			tags, _ := gitops.ListTags(r.Context(), rp)
 			issues := s.store.ListIssues(owner, name)
 			prs := s.store.ListPRs(owner, name)
-			openIssues, openPRs := 0, 0
+			changesets := s.store.ListChangesets(owner, name)
+			openIssues, openPRs, openChangesets := 0, 0, 0
 			for _, it := range issues {
 				if it.State == "open" {
 					openIssues++
@@ -430,6 +526,11 @@ func (s *Server) handleRepoSubroutes(w http.ResponseWriter, r *http.Request, tai
 					openPRs++
 				}
 			}
+			for _, cs := range changesets {
+				if cs.State == "open" {
+					openChangesets++
+				}
+			}
 			sanitized := *repo
 			hasMirrorToken := sanitized.MirrorToken != ""
 			sanitized.MirrorToken = ""
@@ -438,10 +539,14 @@ func (s *Server) handleRepoSubroutes(w http.ResponseWriter, r *http.Request, tai
 				"has_mirror_token": hasMirrorToken,
 				"clone_url":        s.cfg.PublicURL + "/" + owner + "/" + name + ".git",
 				"branches":         branches,
+				"branch_scopes":    s.store.ListBranchScopes(owner, name),
 				"tags":             tags,
+				"releases":         s.store.ListReleases(owner, name),
 				"empty":            len(branches) == 0,
 				"open_issues":      openIssues,
 				"open_prs":         openPRs,
+				"open_changesets":  openChangesets,
+				"snapshot_stats":   s.snapshots.stats(),
 			})
 		case http.MethodPatch:
 			var req struct {
@@ -596,6 +701,10 @@ func (s *Server) handleRepoSubroutes(w http.ResponseWriter, r *http.Request, tai
 			if req.Author == "" {
 				req.Author = s.cfg.DefaultOwner
 			}
+			if _, status, err := s.authorizeWrite(r, owner, name, []string{req.Path}, true); err != nil {
+				writeErr(w, status, err.Error())
+				return
+			}
 			if err := gitops.CommitFile(r.Context(), rp, req.Branch, req.Path, []byte(req.Content), req.Message, req.Author, req.Author+"@yo-git.local"); err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
@@ -651,6 +760,24 @@ func (s *Server) handleRepoSubroutes(w http.ResponseWriter, r *http.Request, tai
 
 	case "pulls":
 		s.handlePulls(w, r, owner, name, repo, rest[1:])
+
+	case "snapshot":
+		s.handleSnapshot(w, r, owner, name, repo)
+
+	case "changesets":
+		s.handleChangesets(w, r, owner, name, repo, rest[1:])
+
+	case "branches":
+		s.handleBranches(w, r, owner, name, rest[1:])
+
+	case "releases":
+		s.handleReleases(w, r, owner, name, repo)
+
+	case "archive":
+		s.handleArchive(w, r, owner, name, rest[1:])
+
+	case "ci":
+		s.handleCI(w, r, owner, name, repo, rest[1:])
 
 	default:
 		writeErr(w, http.StatusNotFound, "unknown repo subroute")
@@ -757,12 +884,47 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, nam
 	}
 }
 
+func evalPRScope(ctx context.Context, rp string, pr *store.PullRequest, cmp *gitops.CompareResult) *store.ScopeReport {
+	if len(pr.ScopePaths) == 0 {
+		return nil
+	}
+	if cmp == nil {
+		var err error
+		cmp, err = gitops.CompareBranches(ctx, rp, pr.BaseBranch, pr.HeadBranch)
+		if err != nil || cmp == nil {
+			return nil
+		}
+	}
+	stats := make([]store.ScopedFileStat, 0, len(cmp.Files))
+	for _, f := range cmp.Files {
+		stats = append(stats, store.ScopedFileStat{
+			Path:      f.Path,
+			Additions: f.Additions,
+			Deletions: f.Deletions,
+		})
+	}
+	return store.EvaluateScopeWithChurn(pr.ScopePaths, stats)
+}
+
 func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name string, repo *store.Repo, rest []string) {
 	rp := s.repoPath(owner, name)
 	if len(rest) == 0 {
 		switch r.Method {
 		case http.MethodGet:
-			writeJSON(w, http.StatusOK, map[string]any{"pulls": s.store.ListPRs(owner, name)})
+			prs := s.store.ListPRs(owner, name)
+			type prListItem struct {
+				*store.PullRequest
+				ScopeReport *store.ScopeReport `json:"scope_report,omitempty"`
+			}
+			out := make([]prListItem, 0, len(prs))
+			for _, pr := range prs {
+				var rep *store.ScopeReport
+				if pr.State == "open" && len(pr.ScopePaths) > 0 {
+					rep = evalPRScope(r.Context(), rp, pr, nil)
+				}
+				out = append(out, prListItem{PullRequest: pr, ScopeReport: rep})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"pulls": out})
 		case http.MethodPost:
 			var req struct {
 				Title      string   `json:"title"`
@@ -771,6 +933,7 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 				HeadBranch string   `json:"head_branch"`
 				BaseBranch string   `json:"base_branch"`
 				Labels     []string `json:"labels"`
+				ScopePaths []string `json:"scope_paths"`
 			}
 			if err := decodeJSON(r, &req); err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())
@@ -786,11 +949,12 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 			if req.Author == "" {
 				req.Author = s.cfg.DefaultOwner
 			}
-			pr, err := s.store.CreatePR(owner, name, req.Title, req.Body, req.Author, req.HeadBranch, req.BaseBranch, req.Labels)
+			pr, err := s.store.CreatePR(owner, name, req.Title, req.Body, req.Author, req.HeadBranch, req.BaseBranch, req.Labels, req.ScopePaths)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
+			s.store.RecordActivity("pr_opened", store.RepoKey(owner, name), req.Author, "opened PR #"+strconv.Itoa(pr.Number)+": "+pr.Title, "/"+owner+"/"+name+"/pulls/"+strconv.Itoa(pr.Number))
 			writeJSON(w, http.StatusCreated, pr)
 		}
 		return
@@ -809,12 +973,19 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 				return
 			}
 			cmp, _ := gitops.CompareBranches(r.Context(), rp, pr.BaseBranch, pr.HeadBranch)
-			writeJSON(w, http.StatusOK, map[string]any{"pull": pr, "compare": cmp})
+			scopeReport := evalPRScope(r.Context(), rp, pr, cmp)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"pull":         pr,
+				"compare":      cmp,
+				"scope_report": scopeReport,
+				"ci_runs":      s.store.ListCIRuns(owner, name, pr.HeadBranch),
+			})
 		case http.MethodPatch:
 			var req struct {
-				State *string `json:"state"`
-				Title *string `json:"title"`
-				Body  *string `json:"body"`
+				State      *string  `json:"state"`
+				Title      *string  `json:"title"`
+				Body       *string  `json:"body"`
+				ScopePaths []string `json:"scope_paths"`
 			}
 			if err := decodeJSON(r, &req); err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())
@@ -829,6 +1000,9 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 				}
 				if req.Body != nil {
 					it.Body = *req.Body
+				}
+				if req.ScopePaths != nil {
+					it.ScopePaths = req.ScopePaths
 				}
 			})
 			if err != nil {
@@ -859,6 +1033,70 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 		writeJSON(w, http.StatusCreated, pr)
 		return
 	}
+	if len(rest) == 2 && rest[1] == "reviews" && r.Method == http.MethodPost {
+		var req struct {
+			Author string `json:"author"`
+			State  string `json:"state"` // approved | changes_requested | commented
+			Body   string `json:"body"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.Author == "" {
+			req.Author = s.cfg.DefaultOwner
+		}
+		pr, err := s.store.AddPRReview(owner, name, num, req.Author, req.State, req.Body)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		s.store.RecordActivity("pr_review", store.RepoKey(owner, name), req.Author, "reviewed PR #"+strconv.Itoa(num)+" ("+req.State+")", "/"+owner+"/"+name+"/pulls/"+strconv.Itoa(num))
+		writeJSON(w, http.StatusCreated, pr)
+		return
+	}
+	if len(rest) == 2 && rest[1] == "inline-comments" && r.Method == http.MethodPost {
+		var req struct {
+			Author string `json:"author"`
+			Path   string `json:"path"`
+			Line   int    `json:"line"`
+			Body   string `json:"body"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if strings.TrimSpace(req.Path) == "" || strings.TrimSpace(req.Body) == "" {
+			writeErr(w, http.StatusBadRequest, "path and body are required")
+			return
+		}
+		if req.Author == "" {
+			req.Author = s.cfg.DefaultOwner
+		}
+		pr, err := s.store.AddPRInlineComment(owner, name, num, req.Author, req.Path, req.Line, req.Body)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, pr)
+		return
+	}
+	if len(rest) == 3 && rest[1] == "inline-comments" && r.Method == http.MethodPatch {
+		var req struct {
+			Resolved bool `json:"resolved"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		pr, err := s.store.SetPRInlineCommentResolved(owner, name, num, rest[2], req.Resolved)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, pr)
+		return
+	}
 	if len(rest) == 2 && rest[1] == "merge" && r.Method == http.MethodPost {
 		pr, err := s.store.GetPR(owner, name, num)
 		if err != nil {
@@ -869,20 +1107,49 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 			writeErr(w, http.StatusConflict, "pull request is not open")
 			return
 		}
+		if _, status, err := s.authorizeWrite(r, owner, name, nil, true); err != nil {
+			writeErr(w, status, err.Error())
+			return
+		}
+		var req struct {
+			Strategy     string `json:"strategy"` // "merge" | "squash" | "rebase"
+			DeleteBranch bool   `json:"delete_branch"`
+		}
+		_ = decodeJSON(r, &req)
+		if req.Strategy != "squash" && req.Strategy != "rebase" {
+			req.Strategy = "merge"
+		}
 		msg := "Merge pull request #" + strconv.Itoa(pr.Number) + " from " + pr.HeadBranch + "\n\n" + pr.Title
-		sha, err := gitops.MergeBranches(r.Context(), rp, pr.BaseBranch, pr.HeadBranch, msg, s.cfg.DefaultOwner, s.cfg.DefaultOwner+"@yo-git.local")
+		if req.Strategy == "squash" {
+			msg = pr.Title + " (#" + strconv.Itoa(pr.Number) + ")\n\n" + pr.Body
+		}
+		sha, err := gitops.MergeBranchesWithStrategy(r.Context(), rp, pr.BaseBranch, pr.HeadBranch, req.Strategy, msg, s.cfg.DefaultOwner, s.cfg.DefaultOwner+"@yo-git.local")
 		if err != nil {
 			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
+		branchDeleted := false
+		if req.DeleteBranch && pr.HeadBranch != repo.DefaultBranch && pr.HeadBranch != pr.BaseBranch {
+			if err := gitops.DeleteBranch(r.Context(), rp, pr.HeadBranch); err == nil {
+				branchDeleted = true
+			}
+		}
 		now := time.Now().UTC()
 		updated, _ := s.store.UpdatePR(owner, name, num, func(it *store.PullRequest) {
 			it.State = "merged"
+			it.MergeStrategy = req.Strategy
 			it.MergeCommit = sha
 			it.MergedBy = s.cfg.DefaultOwner
 			it.MergedAt = &now
 		})
+		s.store.RecordActivity("pr_merged", store.RepoKey(owner, name), s.cfg.DefaultOwner, "merged PR #"+strconv.Itoa(pr.Number)+" ("+req.Strategy+"): "+pr.Title, "/"+owner+"/"+name+"/pulls/"+strconv.Itoa(pr.Number))
 		go s.onRepoPushed(owner, name)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pull": updated, "merge_commit": sha})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"pull":           updated,
+			"merge_commit":   sha,
+			"strategy":       req.Strategy,
+			"branch_deleted": branchDeleted,
+		})
 	}
 }

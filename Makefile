@@ -3,7 +3,7 @@
 ADDR     ?= :3000
 DATA_DIR ?= ./data
 
-.PHONY: build install run test clean docker
+.PHONY: build install run test clean docker service-install service-status service-backup service-uninstall
 
 build:
 	go build -o bin/yo-git ./cmd/yo-git
@@ -24,3 +24,15 @@ clean:
 
 docker:
 	docker compose up -d --build
+
+service-install:
+	./scripts/mac-server.sh install
+
+service-status:
+	./scripts/mac-server.sh status
+
+service-backup:
+	./scripts/mac-server.sh backup
+
+service-uninstall:
+	./scripts/mac-server.sh uninstall

@@ -111,10 +111,24 @@ func Run(args []string) int {
 	switch args[0] {
 	case "repo":
 		err = runRepo(cfg, args[1:])
+	case "branch":
+		err = runBranch(cfg, args[1:])
 	case "pr":
 		err = runPR(cfg, args[1:])
 	case "issue":
 		err = runIssue(cfg, args[1:])
+	case "snapshot":
+		err = runSnapshot(cfg, args[1:])
+	case "submit":
+		err = runSubmit(cfg, args[1:])
+	case "land":
+		err = runLand(cfg, args[1:])
+	case "changesets", "cs":
+		err = runChangesets(cfg, args[1:])
+	case "search":
+		err = runSearch(cfg, args[1:])
+	case "release":
+		err = runRelease(cfg, args[1:])
 	case "auth":
 		err = runAuth(cfg, args[1:])
 	case "config":
@@ -150,23 +164,35 @@ Commands:
   repo mirror [owner/repo]      Sync outbound GitHub mirror immediately
   repo delete <owner/repo>      Delete a repository (--yes)
 
-  pr list                       List pull requests for current (or --repo) repository
-  pr create                     Create a pull request from current branch
+  branch create <name> --scope  Create branch with declared folder scope + soft post-commit hook
+  branch scope [folders]        View/set current branch folder scope & check for drift
+  branch list                   List local branches and their declared folder scopes
+  branch hook install           Install non-blocking post-commit scope hook in this repo
+
+  pr list                       List pull requests (with scope drift status)
+  pr view <number>              View pull request details & scope drift report
+  pr create                     Create a pull request (inherits branch --scope, warns on drift)
   pr merge <number>             Merge a pull request server-side
 
   issue list                    List issues for current (or --repo) repository
   issue create                  Create a new issue
 
+  AI-Lab Source Control (Scion + Antique + Agent IAM):
+  snapshot <repo>               Instant, cached sparse checkout (--ref main --paths src/ --out dir)
+  submit --title ...            API-first server-side changeset commit (zero .git needed)
+  land <number>                 Lock-free server-side CAS merge onto base branch
+  changesets                    List changesets and verification checks
+
   auth login                    Configure server URL, owner, and access token
-  auth token create [name]      Generate a personal access token for HTTPS git push
+  auth token create [name]      Create human or path-scoped --agent IAM token
   config set-url <url>          Set the yo-git server URL (default: http://localhost:3000)
   config show                   Show current CLI configuration
 
 Examples:
-  yo-git repo create my-app --source . --push
-  yo-git repo create my-app --readme --mirror https://github.com/you/my-app.git
-  yo-git pr create --title "Add feature" --base main
-  yo-git pr merge 1
+  yo-git snapshot my-app --ref main --paths src/evals/ --out ./sandbox
+  yo-git submit --repo my-app --title "Tune evals" --files experiments/run.py --check "evals:pass:98.4%"
+  yo-git land 1 --repo my-app
+  yo-git auth token create eval-bot --agent --allow "experiments/**" --deny "infra/**"
 `)
 }
 
@@ -496,21 +522,93 @@ func runPR(cfg Config, args []string) error {
 		}
 		var res struct {
 			Pulls []struct {
-				Number     int    `json:"number"`
-				State      string `json:"state"`
-				Title      string `json:"title"`
-				HeadBranch string `json:"head_branch"`
-				BaseBranch string `json:"base_branch"`
+				Number      int      `json:"number"`
+				State       string   `json:"state"`
+				Title       string   `json:"title"`
+				HeadBranch  string   `json:"head_branch"`
+				BaseBranch  string   `json:"base_branch"`
+				ScopePaths  []string `json:"scope_paths"`
+				ScopeReport *struct {
+					HasDrift       bool     `json:"has_drift"`
+					OutOfScope     []string `json:"out_of_scope"`
+					TotalFiles     int      `json:"total_files"`
+					InScopeLinePct int      `json:"in_scope_line_pct"`
+				} `json:"scope_report"`
 			} `json:"pulls"`
 		}
 		if err := apiCall(cfg, http.MethodGet, fmt.Sprintf("/api/repos/%s/%s/pulls", owner, name), nil, &res); err != nil {
 			return err
 		}
 		for _, pr := range res.Pulls {
-			fmt.Printf("#%d\t[%s]\t%s\t(%s -> %s)\n", pr.Number, pr.State, pr.Title, pr.HeadBranch, pr.BaseBranch)
+			scopeTag := ""
+			if pr.ScopeReport != nil {
+				if pr.ScopeReport.HasDrift {
+					scopeTag = fmt.Sprintf("\t[⚠ drift: %d/%d outside, %d%% lines in scope]",
+						len(pr.ScopeReport.OutOfScope), pr.ScopeReport.TotalFiles, pr.ScopeReport.InScopeLinePct)
+				} else {
+					scopeTag = fmt.Sprintf("\t[✓ in scope: %s]", strings.Join(pr.ScopePaths, ","))
+				}
+			} else if len(pr.ScopePaths) > 0 {
+				scopeTag = fmt.Sprintf("\t[scope: %s]", strings.Join(pr.ScopePaths, ","))
+			}
+			fmt.Printf("#%d\t[%s]\t%s\t(%s -> %s)%s\n", pr.Number, pr.State, pr.Title, pr.HeadBranch, pr.BaseBranch, scopeTag)
 		}
 		if len(res.Pulls) == 0 {
 			fmt.Println("No pull requests.")
+		}
+		return nil
+
+	case "view":
+		fs := flag.NewFlagSet("pr view", flag.ContinueOnError)
+		repoFlag := fs.String("repo", "", "owner/repo")
+		if err := fs.Parse(reorderFlags(fs, args[1:])); err != nil {
+			return err
+		}
+		num := fs.Arg(0)
+		if num == "" {
+			return errors.New("usage: yo-git pr view <number> [--repo owner/repo]")
+		}
+		owner, name, err := parseOwnerRepo(cfg, *repoFlag)
+		if err != nil {
+			return err
+		}
+		var detail struct {
+			Pull struct {
+				Number     int      `json:"number"`
+				Title      string   `json:"title"`
+				State      string   `json:"state"`
+				Author     string   `json:"author"`
+				HeadBranch string   `json:"head_branch"`
+				BaseBranch string   `json:"base_branch"`
+				ScopePaths []string `json:"scope_paths"`
+			} `json:"pull"`
+			ScopeReport *struct {
+				HasDrift       bool     `json:"has_drift"`
+				InScope        []string `json:"in_scope"`
+				OutOfScope     []string `json:"out_of_scope"`
+				TotalFiles     int      `json:"total_files"`
+				InScopeLinePct int      `json:"in_scope_line_pct"`
+			} `json:"scope_report"`
+		}
+		if err := apiCall(cfg, http.MethodGet, fmt.Sprintf("/api/repos/%s/%s/pulls/%s", owner, name, num), nil, &detail); err != nil {
+			return err
+		}
+		p := detail.Pull
+		fmt.Printf("#%d [%s] %s\n", p.Number, p.State, p.Title)
+		fmt.Printf("  Branch: %s -> %s (by %s)\n", p.HeadBranch, p.BaseBranch, p.Author)
+		if len(p.ScopePaths) > 0 {
+			fmt.Printf("  Scope:  %s\n", strings.Join(p.ScopePaths, ", "))
+		}
+		if rep := detail.ScopeReport; rep != nil {
+			if rep.HasDrift {
+				fmt.Printf("  Status: ⚠ Soft scope warning — %d of %d files outside scope (%d%% of diff lines in scope)\n",
+					len(rep.OutOfScope), rep.TotalFiles, rep.InScopeLinePct)
+				for _, f := range rep.OutOfScope {
+					fmt.Printf("    • [OUT OF SCOPE] %s\n", f)
+				}
+			} else {
+				fmt.Printf("  Status: ✓ All %d changed files inside declared scope\n", rep.TotalFiles)
+			}
 		}
 		return nil
 
@@ -521,6 +619,7 @@ func runPR(cfg Config, args []string) error {
 		body := fs.String("body", "", "Pull request body")
 		base := fs.String("base", "main", "Base branch")
 		head := fs.String("head", "", "Head branch (defaults to current git branch)")
+		scopeFlag := fs.String("scope", "", "Folder(s) where the bulk of the change should be (CSV; defaults to branch scope)")
 		if err := fs.Parse(reorderFlags(fs, args[1:])); err != nil {
 			return err
 		}
@@ -534,6 +633,11 @@ func runPR(cfg Config, args []string) error {
 		if *title == "" || *head == "" {
 			return errors.New("--title and head branch are required")
 		}
+		scopes := splitCSV(*scopeFlag)
+		if len(scopes) == 0 {
+			scopes = getLocalBranchScope(*head)
+		}
+		printSoftScopeWarning(scopes, *base)
 		var pr struct {
 			Number int `json:"number"`
 		}
@@ -542,6 +646,7 @@ func runPR(cfg Config, args []string) error {
 			"body":        *body,
 			"base_branch": *base,
 			"head_branch": *head,
+			"scope_paths": scopes,
 			"author":      cfg.Owner,
 		}, &pr); err != nil {
 			return err
@@ -552,24 +657,42 @@ func runPR(cfg Config, args []string) error {
 	case "merge":
 		fs := flag.NewFlagSet("pr merge", flag.ContinueOnError)
 		repoFlag := fs.String("repo", "", "owner/repo")
+		squash := fs.Bool("squash", false, "Squash commits into a single commit on base")
+		rebase := fs.Bool("rebase", false, "Rebase / fast-forward merge onto base")
+		delBranch := fs.Bool("delete-branch", false, "Delete head branch after merge")
 		if err := fs.Parse(reorderFlags(fs, args[1:])); err != nil {
 			return err
 		}
 		num := fs.Arg(0)
 		if num == "" {
-			return errors.New("usage: yo-git pr merge <number>")
+			return errors.New("usage: yo-git pr merge <number> [--squash|--rebase] [--delete-branch]")
 		}
 		owner, name, err := parseOwnerRepo(cfg, *repoFlag)
 		if err != nil {
 			return err
 		}
-		var res struct {
-			MergeCommit string `json:"merge_commit"`
+		strategy := "merge"
+		if *squash {
+			strategy = "squash"
+		} else if *rebase {
+			strategy = "rebase"
 		}
-		if err := apiCall(cfg, http.MethodPost, fmt.Sprintf("/api/repos/%s/%s/pulls/%s/merge", owner, name, num), nil, &res); err != nil {
+		var res struct {
+			MergeCommit   string `json:"merge_commit"`
+			Strategy      string `json:"strategy"`
+			BranchDeleted bool   `json:"branch_deleted"`
+		}
+		if err := apiCall(cfg, http.MethodPost, fmt.Sprintf("/api/repos/%s/%s/pulls/%s/merge", owner, name, num), map[string]any{
+			"strategy":      strategy,
+			"delete_branch": *delBranch,
+		}, &res); err != nil {
 			return err
 		}
-		fmt.Printf("✓ Merged PR #%s (commit %s)\n", num, res.MergeCommit)
+		extra := ""
+		if res.BranchDeleted {
+			extra = ", deleted head branch"
+		}
+		fmt.Printf("✓ Merged PR #%s (%s, commit %s%s)\n", num, res.Strategy, shortSHA(res.MergeCommit), extra)
 		return nil
 
 	default:
@@ -667,20 +790,43 @@ func runAuth(cfg Config, args []string) error {
 
 	case "token":
 		if len(args) >= 2 && args[1] == "create" {
-			name := "cli-token"
-			if len(args) >= 3 {
-				name = args[2]
+			fs := flag.NewFlagSet("auth token create", flag.ContinueOnError)
+			isAgent := fs.Bool("agent", false, "Create a path-scoped agent IAM token")
+			allow := fs.String("allow", "", "Comma-separated allowed path globs (e.g. experiments/**,evals/**)")
+			deny := fs.String("deny", "", "Comma-separated denied path globs (e.g. infra/**,go.mod)")
+			repos := fs.String("repos", "", "Comma-separated allowed repos (e.g. yoshih/my-app)")
+			allowLand := fs.Bool("allow-land", false, "Allow agent token to directly land onto base branch")
+			if err := fs.Parse(reorderFlags(fs, args[2:])); err != nil {
+				return err
+			}
+			name := fs.Arg(0)
+			if name == "" {
+				name = "cli-token"
+			}
+			role := "human"
+			canLand := true
+			if *isAgent {
+				role = "agent"
+				canLand = *allowLand
 			}
 			var tok struct {
 				Value string `json:"value"`
 			}
-			if err := apiCall(cfg, http.MethodPost, "/api/tokens", map[string]any{"name": name, "owner": cfg.Owner}, &tok); err != nil {
+			if err := apiCall(cfg, http.MethodPost, "/api/tokens", map[string]any{
+				"name":          name,
+				"owner":         cfg.Owner,
+				"role":          role,
+				"allowed_repos": splitCSV(*repos),
+				"allow_paths":   splitCSV(*allow),
+				"deny_paths":    splitCSV(*deny),
+				"allow_land":    canLand,
+			}, &tok); err != nil {
 				return err
 			}
 			fmt.Println(tok.Value)
 			return nil
 		}
-		return errors.New("usage: yo-git auth token create [name]")
+		return errors.New("usage: yo-git auth token create [name] [--agent --allow 'experiments/**' --deny 'infra/**']")
 
 	default:
 		return fmt.Errorf("unknown auth subcommand: %s", args[0])
